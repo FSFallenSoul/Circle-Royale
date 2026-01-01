@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Mini Battle Royale (Protótipo) — PT-BR</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    html,body { height:100%; margin:0; background:#111; color:#eee; font-family: Inter, Arial, sans-serif; }
+    #container { display:flex; height:100%; align-items:center; justify-content:center; gap:16px; padding:16px; box-sizing:border-box; }
+    canvas { background: linear-gradient(#2b3,#134); border-radius:8px; box-shadow:0 8px 30px rgba(0,0,0,0.7); }
+    #ui { width:320px; max-width:30%; min-width:240px; }
+    h1 { margin:0 0 12px 0; font-size:18px; }
+    p { margin:6px 0; font-size:13px; line-height:1.3; }
+    button { padding:8px 12px; font-size:14px; border-radius:6px; border:0; background:#2a9; color:#042; cursor:pointer; }
+    .muted { color:#cfe; opacity:0.8; font-size:13px; }
+  </style>
+</head>
+<body>
+  <div id="container">
+    <canvas id="game" width="1200" height="800"></canvas>
+    <div id="ui">
+      <h1>Mini Battle Royale — Protótipo</h1>
+      <p>Controles: <span class="muted">WASD = mover, mouse = mirar, clique = atirar, R = reiniciar partida</span></p>
+      <p id="status" class="muted">Partida pronta. Clique no canvas para focar e começar a jogar.</p>
+      <div style="margin-top:8px">
+        <button id="restart">Reiniciar partida (R)</button>
+        <button id="spawnLoot">Gerar loot</button>
+      </div>
+      <p style="margin-top:12px; font-size:13px;">Código comentado em PT-BR — ideal para vídeo/tutorial.</p>
+    </div>
+  </div>
+
+<script>
+/* Versão single‑player / local — compatível com GitHub Pages (não requer servidor) */
+
+/* CONFIG */
+const CONFIG = {
+  width: 1200,
+  height: 800,
+  botCount: 8,
+  maxBullets: 200,
+  initialSafeRadius: 380,
+  safeShrinkSteps: 6,
+  safeShrinkInterval: 18000,
+  damageOutsidePerSec: 10,
+  playerMaxHP: 100,
+  lootSpawnInterval: 7000,
+  showDebug: false
+};
+
+/* UTIL */
+function rand(min,max){ return Math.random()*(max-min)+min; }
+function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+function dist(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return Math.hypot(dx,dy); }
+function angleTo(a,b){ return Math.atan2(b.y-a.y, b.x-a.x); }
+function now(){ return performance.now(); }
+function choose(arr){ return arr[Math.floor(Math.random()*arr.length)]; }
+
+/* CANVAS */
+const canvas = document.getElementById('game');
+canvas.width = CONFIG.width; canvas.height = CONFIG.height;
+const ctx = canvas.getContext('2d');
+
+/* UI */
+const statusEl = document.getElementById('status');
+document.getElementById('restart').onclick = () => initGame();
+document.getElementById('spawnLoot').onclick = () => spawnLoot();
+
+/* ESTADO */
+let state = { running:false, players:[], bullets:[], loot:[], safeCircle:{ x:CONFIG.width/2, y:CONFIG.height/2, r:CONFIG.initialSafeRadius }, safeTargetRadius:CONFIG.initialSafeRadius, lastSafeShrinkAt:0, lastLootAt:0, startTime:0, winner:null };
+
+/* ENTIDADES */
+class Entity { constructor(x,y){ this.x=x; this.y=y; this.vx=0; this.vy=0; this.r=8; } step(dt){ this.x += this.vx*dt; this.y += this.vy*dt; this.x = clamp(this.x,0,CONFIG.width); this.y = clamp(this.y,0,CONFIG.height); } }
+
+class Player extends Entity {
+  constructor(x,y,isHuman=false){
+    super(x,y);
+    this.isHuman = isHuman;
+    this.hp = CONFIG.playerMaxHP;
+    this.speed = isHuman ? 220 : 160;
+    this.color = isHuman ? '#1af' : '#f64';
+    this.name = isHuman ? 'VOCÊ' : 'BOT';
+    this.angle = 0;
+    this.fireCooldown = 0;
+    this.weapon = { name: 'Pistola', damage: 14, rate: 300, bulletSpeed: 600, spread: 0.12 };
+    this.alive = true;
+    this.kills = 0;
+    this.target = null;
+    this.nextRetargetAt = 0;
+  }
+  shoot(targetX,targetY){
+    if(!this.alive) return;
+    if(this.fireCooldown > now()) return;
+    this.fireCooldown = now() + this.weapon.rate;
+    const ang = Math.atan2(targetY - this.y, targetX - this.x) + rand(-this.weapon.spread, this.weapon.spread);
+    const speed = this.weapon.bulletSpeed;
+    const b = new Bullet(this.x + Math.cos(ang)*12, this.y + Math.sin(ang)*12, ang, speed, this.weapon.damage, this);
+    state.bullets.push(b);
+    if(state.bullets.length > CONFIG.maxBullets) state.bullets.shift();
+  }
+}
+
+class Bullet extends Entity {
+  constructor(x,y,ang,speed,damage,owner){
+    super(x,y);
+    this.vx = Math.cos(ang)*speed;
+    this.vy = Math.sin(ang)*speed;
+    this.r = 3;
+    this.life = 2200;
+    this.created = now();
+    this.damage = damage;
+    this.owner = owner;
+  }
+  step(dt){
+    super.step(dt);
+    this.life -= dt*1000;
+    if(this.life <= 0) this.expire = true;
+    if(this.x < -10 || this.x > CONFIG.width+10 || this.y < -10 || this.y > CONFIG.height+10) this.expire = true;
+  }
+}
+
+class Loot { constructor(x,y,type){ this.x=x; this.y=y; this.type=type; this.r=10; this.spawnedAt = now(); } applyTo(player){ if(this.type==='kit') player.hp = clamp(player.hp + 40,0,CONFIG.playerMaxHP); else if(this.type==='gun') player.weapon = { name:'Rifle', damage:26, rate:450, bulletSpeed:700, spread:0.06 }; else player.weapon = { name:'SMG', damage:10, rate:100, bulletSpeed:650, spread:0.16 }; } }
+
+/* CONTROLES */
+const keys = {}; const mouse = { x:0, y:0, down:false };
+window.addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; if(e.key.toLowerCase()==='r') initGame(); });
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('mousemove', e => { const rect = canvas.getBoundingClientRect(); mouse.x = (e.clientX - rect.left) * (canvas.width/rect.width); mouse.y = (e.clientY - rect.top) * (canvas.height/rect.height); });
+canvas.addEventListener('mousedown', e => { mouse.down = true; canvas.focus(); });
+canvas.addEventListener('mouseup', e => { mouse.down = false; });
+
+/* INICIALIZAÇÃO */
+function initGame(){
+  state = { running:true, players:[], bullets:[], loot:[], safeCircle:{ x:CONFIG.width/2, y:CONFIG.height/2, r:CONFIG.initialSafeRadius }, safeTargetRadius:CONFIG.initialSafeRadius, lastSafeShrinkAt: now() + 5000, lastLootAt: now() + 1000, startTime: now(), winner: null };
+  const player = new Player(rand(100,CONFIG.width-100), rand(100,CONFIG.height-100), true);
+  state.players.push(player);
+  for(let i=0;i<CONFIG.botCount;i++){
+    const b = new Player(rand(50,CONFIG.width-50), rand(50,CONFIG.height-50), false);
+    b.name = 'BOT #' + (i+1); b.color = '#f64'; b.speed = rand(120,170);
+    state.players.push(b);
+  }
+  for(const bot of state.players.filter(p => !p.isHuman)){ assignTargetToBot(bot); bot.nextRetargetAt = now() + rand(1500,6000); }
+  statusEl.textContent = 'Partida iniciada — lute para ser o último vivo!';
+  state.winner = null; state.startTime = now();
+}
+
+function assignTargetToBot(bot){
+  const choices = state.players.filter(p => p !== bot && p.alive);
+  if(choices.length === 0){ bot.target = null; return; }
+  bot.target = choose(choices);
+}
+
+/* BOT AI */
+function botAI(bot, dt){
+  if(!bot.alive) return;
+  if(!bot.target || !bot.target.alive || now() > bot.nextRetargetAt || Math.random() < 0.01){
+    if(Math.random() < 0.25){
+      let nearest = null, nd = Infinity;
+      for(const p of state.players){ if(p === bot || !p.alive) continue; const d = dist(bot,p); if(d < nd){ nd = d; nearest = p; } }
+      bot.target = nearest || choose(state.players.filter(p => p !== bot && p.alive));
+    } else {
+      bot.target = choose(state.players.filter(p => p !== bot && p.alive));
+    }
+    bot.nextRetargetAt = now() + rand(2000,8000);
+  }
+  const target = bot.target; if(!target) return;
+  const d = dist(bot,target);
+  if(d > 220){
+    const ang = angleTo(bot, target); bot.vx = Math.cos(ang)*bot.speed; bot.vy = Math.sin(ang)*bot.speed;
+  } else {
+    const ang = angleTo(target, bot);
+    const strafe = (Math.sin(now()/200 + bot.x) > 0) ? Math.PI/2 : -Math.PI/2;
+    const moveAng = angleTo(bot, target) + strafe * 0.6;
+    bot.vx = Math.cos(moveAng) * bot.speed * 0.6; bot.vy = Math.sin(moveAng) * bot.speed * 0.6;
+    if(Math.random() < clamp(0.02 + 0.6*(1 - d/240), 0.02, 0.7)){
+      bot.angle = angleTo(bot, target); const tx = target.x + rand(-12,12), ty = target.y + rand(-12,12);
+      bot.shoot(tx, ty);
+    }
+  }
+  if(bot.hp < 40 && Math.random() < 0.02){
+    const nearbyLoot = state.loot.filter(l => dist(bot,l) < 260);
+    if(nearbyLoot.length){ const l = choose(nearbyLoot); const ang = angleTo(bot,l); bot.vx = Math.cos(ang)*bot.speed; bot.vy = Math.sin(ang)*bot.speed; }
+  }
+}
+
+/* COLISÕES */
+function checkCollisions(dt){
+  for(const b of state.bullets){
+    if(b.expire) continue;
+    for(const p of state.players){
+      if(!p.alive) continue;
+      if(p === b.owner) continue;
+      if(dist(b,p) < p.r + b.r + 2){
+        p.hp -= b.damage; b.expire = true;
+        if(p.hp <= 0){ p.alive = false; b.owner.kills++; if(p.isHuman) statusEl.textContent = 'Você morreu! Aperte R para reiniciar.'; for(const bot of state.players.filter(x => !x.isHuman && x.alive)){ if(bot.target === p){ bot.nextRetargetAt = now() + 200; } } }
+      }
+    }
+  }
+  for(let i = state.loot.length - 1; i >= 0; i--){
+    const l = state.loot[i];
+    for(const p of state.players){ if(!p.alive) continue; if(dist(p,l) < p.r + l.r + 2){ l.applyTo(p); state.loot.splice(i,1); break; } }
+  }
+}
+
+/* SAFE ZONE */
+function updateSafeZone(){
+  const t = now();
+  if(t > state.lastSafeShrinkAt + CONFIG.safeShrinkInterval && state.safeTargetRadius > 40){
+    const shrinkAmount = CONFIG.initialSafeRadius / (CONFIG.safeShrinkSteps + 1);
+    state.safeTargetRadius = clamp(state.safeTargetRadius - shrinkAmount, 40, CONFIG.initialSafeRadius);
+    state.lastSafeShrinkAt = t;
+  }
+  state.safeCircle.r += (state.safeTargetRadius - state.safeCircle.r) * 0.01;
+}
+
+/* LOOT */
+function spawnLoot(){
+  const types = ['kit','gun','smg'];
+  for(let i=0;i<3;i++){ const x = rand(50, CONFIG.width-50), y = rand(50, CONFIG.height-50); state.loot.push(new Loot(x,y, choose(types))); }
+}
+
+/* LOOP */
+let lastFrame = now();
+function stepFrame(){
+  const t = now();
+  const dt = Math.min(0.035, (t - lastFrame)/1000);
+  lastFrame = t;
+  if(state.running){
+    updateSafeZone();
+    const player = state.players.find(p => p.isHuman);
+    if(player && player.alive){
+      const dirx = (keys['d']?1:0) - (keys['a']?1:0);
+      const diry = (keys['s']?1:0) - (keys['w']?1:0);
+      const norm = Math.hypot(dirx, diry) || 1;
+      player.vx = (dirx / norm) * player.speed;
+      player.vy = (diry / norm) * player.speed;
+      player.angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+      if(mouse.down) player.shoot(mouse.x, mouse.y);
+    }
+    for(const b of state.players) if(!b.isHuman) botAI(b, dt);
+    for(const p of state.players) if(p.alive) p.step(dt);
+    for(const b of state.bullets) b.step(dt);
+    state.bullets = state.bullets.filter(b => !b.expire);
+    checkCollisions(dt);
+    if(now() > state.lastLootAt + CONFIG.lootSpawnInterval){ spawnLoot(); state.lastLootAt = now(); }
+    const alive = state.players.filter(p => p.alive);
+    if(alive.length <= 1){ state.running = false; state.winner = alive[0] || null; if(state.winner) statusEl.textContent = (state.winner.isHuman ? 'Você venceu! Parabéns!' : `${state.winner.name} venceu!`); else statusEl.textContent = 'Nenhum vencedor (todos mortos).'; }
+  }
+  draw();
+  requestAnimationFrame(stepFrame);
+}
+
+/* RENDER */
+function draw(){
+  ctx.clearRect(0,0,canvas.width, canvas.height);
+  drawGrid();
+  ctx.save(); ctx.beginPath(); ctx.fillStyle = 'rgba(10,10,10,0.28)'; ctx.fillRect(0,0,canvas.width, canvas.height); ctx.restore();
+  ctx.beginPath(); ctx.fillStyle = 'rgba(10,20,10,0.04)'; ctx.arc(state.safeCircle.x, state.safeCircle.y, state.safeCircle.r, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(200,255,200,0.18)'; ctx.arc(state.safeCircle.x, state.safeCircle.y, state.safeCircle.r, 0, Math.PI*2); ctx.stroke();
+  for(const l of state.loot){
+    if(l.type === 'kit'){ ctx.fillStyle = '#fffa'; ctx.fillRect(l.x-8, l.y-8, 16, 16); ctx.fillStyle = '#a33'; ctx.fillRect(l.x-2, l.y-6, 4, 12); ctx.fillRect(l.x-6, l.y-2, 12, 4); }
+    else if(l.type === 'gun'){ ctx.fillStyle = '#ffd'; ctx.beginPath(); ctx.ellipse(l.x, l.y, 10,6,0,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#300'; ctx.fillRect(l.x-6, l.y-2, 12,4); }
+    else { ctx.fillStyle = '#dfd'; ctx.beginPath(); ctx.moveTo(l.x,l.y-10); ctx.lineTo(l.x+10,l.y+10); ctx.lineTo(l.x-10,l.y+10); ctx.fill(); }
+  }
+  for(const p of state.players){
+    ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(p.x+6, p.y+8, p.r+4, p.r+2, 0, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = p.alive ? p.color : '#444'; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2); ctx.fill();
+    const ang = p.angle || 0; const gx = p.x + Math.cos(ang)*(p.r+8); const gy = p.y + Math.sin(ang)*(p.r+8);
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(gx, gy); ctx.stroke();
+    ctx.fillStyle = '#000c'; ctx.fillRect(p.x - 20, p.y - 28, 40, 6);
+    const hpw = clamp((p.hp/CONFIG.playerMaxHP)*40,0,40); ctx.fillStyle = hpw > 15 ? '#4f4' : '#f66'; ctx.fillRect(p.x - 20, p.y - 28, hpw, 6);
+    ctx.fillStyle = '#fff'; ctx.font = '11px Inter,Arial'; ctx.textAlign = 'center'; ctx.fillText(p.name, p.x, p.y - 36);
+    if(!p.isHuman && p.alive && p.target){ ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,0.06)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.target.x, p.target.y); ctx.stroke(); ctx.restore(); }
+  }
+  ctx.fillStyle = '#ffd'; for(const b of state.bullets){ ctx.beginPath(); ctx.arc(b.x,b.y,b.r,0,Math.PI*2); ctx.fill(); }
+  drawHUD();
+}
+
+function drawGrid(){ ctx.save(); ctx.globalAlpha = 0.06; ctx.strokeStyle = '#000'; ctx.lineWidth = 1; const step = 40; for(let x=0;x<canvas.width;x+=step){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,canvas.height); ctx.stroke(); } for(let y=0;y<canvas.height;y+=step){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(canvas.width,y); ctx.stroke(); } ctx.restore(); }
+
+function drawHUD(){ const player = state.players.find(p => p.isHuman); ctx.save(); ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(12, 12, 260, 80); ctx.fillStyle = '#fff'; ctx.font = '16px Inter,Arial'; ctx.textAlign = 'left'; if(player){ ctx.fillText(`HP: ${Math.max(0,Math.round(player.hp))}`, 26, 36); ctx.fillText(`Arma: ${player.weapon.name}`, 26, 58); ctx.fillText(`Kills: ${player.kills}`, 160, 36); } else { ctx.fillText('Sem jogador', 26, 36); } const aliveCount = state.players.filter(p => p.alive).length; const elapsed = Math.floor((now() - state.startTime)/1000); ctx.textAlign = 'center'; ctx.fillText(`Vivos: ${aliveCount}   Tempo: ${elapsed}s`, canvas.width/2, 28); ctx.textAlign = 'right'; ctx.fillText(`Safe r: ${Math.round(state.safeCircle.r)}`, canvas.width-20, 28); ctx.restore(); }
+
+/* INICIO */
+initGame();
+requestAnimationFrame(stepFrame);
+</script>
+</body>
+</html>
